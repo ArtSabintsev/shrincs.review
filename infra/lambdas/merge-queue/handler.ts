@@ -1,13 +1,14 @@
 // merge-queue (01 REQ-751, REQ-752, REQ-753, REQ-755; 03 §2.3 D step 6, §3.2; T-31; ADR 5034).
 // Reserved concurrency 1. Triggered by webhook-ingest (an event naming a PR; a passing gate names its PR in
-// `external_id`) or by the 5-minute schedule (the backstop: one listing of every open PR, then the per-PR checks
-// for the PRs that listing does not rule out). Adds open PRs to GitHub's native merge queue when the required
-// `shrincs-gate` check from `shrincs-review-bot` passed on the current head SHA and GitHub reports the PR
+// `external_id`, which a successful Actions suite can also look up) or by the 5-minute schedule (the backstop:
+// one listing of every open PR, then per-PR checks for the PRs that listing does not rule out).
+// Adds open PRs to GitHub's native merge queue when the required `shrincs-gate` check from
+// `shrincs-review-bot` passed on the current head SHA and GitHub reports the PR
 // mergeable. It never approves, merges directly, pushes or touches rulesets; the rulesets still decide what can
 // merge. Idempotent: PRs already in the queue are skipped, and the enqueue is pinned to the head SHA that was
 // checked (`expectedHeadOid`).
 import { BudgetExhaustedError } from "../lib/github.ts";
-import type { MergeQueueDeps, OpenPull, PullSummary } from "./ports.ts";
+import type { CheckRun, MergeQueueDeps, OpenPull, PullSummary, QueueRemoval } from "./ports.ts";
 
 // Matches merge_queue_schedule in infra/modules/github-app-broker/variables.tf (a test compares the two). It only
 // paces the scan rotation: one turn per scheduled scan.
@@ -29,7 +30,8 @@ export const HOLD_LABELS = new Set(["hygiene:lease-unverified", "hygiene:conflic
 
 export type Skip =
   | "draft" | "base" | "held" | "gate-missing" | "gate-pending" | "gate-failed" | "queued" | "mergeable-unknown" | "not-mergeable"
-  | "head-moved" | "platform" | "files-incomplete" | "closed" | "enqueue-unprocessable" | "queue-cooldown" | "queue-retry-limit";
+  | "head-moved" | "platform" | "files-incomplete" | "closed" | "enqueue-unprocessable" | "queue-cooldown" | "queue-retry-limit"
+  | "check-failed" | "check-pending" | "queue-failed-checks" | "queue-removed-manually";
 
 export interface MergeQueueResult {
   enqueued: number[];
@@ -51,16 +53,52 @@ export interface MergeQueueEvent {
   time?: string;
 }
 
+type QueueCandidate = PullSummary & { requireGateTag?: true };
+
 /** Platform PRs are merged by humans only (REQ-753); `baseline/**` is CODEOWNERS-gated but queued once approved (REQ-755). */
 export function touchesPlatform(paths: string[], isPlatformPath: (p: string) => boolean): boolean {
   return paths.some((p) => isPlatformPath(p) && !p.startsWith("baseline/"));
 }
 
-/** The hold after removals from the queue since the gate passed (ADR 5034): wait after one, stop after two. */
-export function removalHold(removed: string[], passedAt: number): "queue-retry-limit" | "queue-cooldown" | undefined {
-  const removals = removed.map(Date.parse).filter((t) => t >= passedAt);
+/** Conclusions of a check run that mean the head commit failed it. Cancelled and skipped runs prove nothing either way. */
+const FAILED_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure", "action_required"]);
+
+/**
+ * The newest run of every other check on the head commit that failed (ADR 5034). A PR whose own checks are red
+ * would fail its merge group too, and take every entry queued behind it down with it.
+ */
+export function failedChecks(runs: CheckRun[], sha: string, gateCheckName: string, ignored: string[] = []): string[] {
+  return otherChecks(runs, sha, gateCheckName, ignored).filter((r) => r.status === "completed" && FAILED_CONCLUSIONS.has(r.conclusion ?? "")).map((r) => r.name).sort();
+}
+
+/** The other checks on the head commit whose newest run has not finished. */
+export function pendingChecks(runs: CheckRun[], sha: string, gateCheckName: string, ignored: string[] = []): string[] {
+  return otherChecks(runs, sha, gateCheckName, ignored).filter((r) => r.status !== "completed").map((r) => r.name).sort();
+}
+
+// The newest run of each check on this head, per App and name, without the gate and the ignored names.
+function otherChecks(runs: CheckRun[], sha: string, gateCheckName: string, ignored: string[]): CheckRun[] {
+  const newest = new Map<string, CheckRun>();
+  for (const r of runs) {
+    if (r.head_sha !== sha || r.name === gateCheckName || ignored.includes(r.name)) continue;
+    const key = `${r.app?.slug ?? ""}/${r.name}`;
+    const seen = newest.get(key);
+    if (!seen || r.id > seen.id) newest.set(key, r);
+  }
+  return [...newest.values()];
+}
+
+/**
+ * The hold after removals from the queue since the gate passed (ADR 5034). A removal for failed checks, or by a
+ * person, is not retried: the same head would fail or be removed again. Any other removal: wait after one, stop
+ * after two. A new gate result (a new head, or a re-evaluation) starts the count again.
+ */
+export function removalHold(removed: QueueRemoval[], passedAt: number): "queue-failed-checks" | "queue-removed-manually" | "queue-retry-limit" | "queue-cooldown" | undefined {
+  const removals = removed.map((r) => ({ at: Date.parse(r.at), reason: (r.reason ?? "").toLowerCase() })).filter((r) => r.at >= passedAt);
+  if (removals.some((r) => r.reason === "failed_checks")) return "queue-failed-checks";
+  if (removals.some((r) => r.reason === "manual")) return "queue-removed-manually";
   if (removals.length >= 2) return "queue-retry-limit";
-  if (removals.length && Date.now() - removals[0]! < QUEUE_RETRY_COOLDOWN_MS) return "queue-cooldown";
+  if (removals.length && Date.now() - removals[0]!.at < QUEUE_RETRY_COOLDOWN_MS) return "queue-cooldown";
   return undefined;
 }
 
@@ -68,7 +106,7 @@ export class MergeQueue {
   private calls = 0;
   private attempts = 0;
   /** PRs whose mergeability GitHub had not computed on the first look. */
-  private unknown: PullSummary[] = [];
+  private unknown: QueueCandidate[] = [];
   constructor(private readonly d: MergeQueueDeps) {}
 
   private async call<T>(f: () => Promise<T>): Promise<T> {
@@ -127,7 +165,48 @@ export class MergeQueue {
     yield* candidates.slice(0, start);
   }
 
-  private async *candidates(ev: MergeQueueEvent, res: MergeQueueResult): AsyncGenerator<PullSummary> {
+  // The required check, from the pinned App, on this exact head SHA; the newest run decides.
+  private gateOf(runs: CheckRun[], sha: string): CheckRun | undefined {
+    const c = this.d.config;
+    return runs.filter((r) => r.name === c.gateCheckName && r.head_sha === sha && r.app?.slug === c.gateAppSlug)
+      .sort((a, b) => b.id - a.id)[0];
+  }
+
+  private async latestGateRun(sha: string) {
+    const { config: c, github } = this.d;
+    return this.gateOf(await this.call(() => github.listCheckRunsForRef(sha, { check_name: c.gateCheckName })), sha);
+  }
+
+  // The gate webhook can arrive before GitHub accepts an enqueue. A later Actions suite has no
+  // PR tag of its own, so read the live gate for a pointer and require that binding again in consider().
+  private async *resolveActionsSuite(sha: string): AsyncGenerator<QueueCandidate> {
+    const miss = (reason: string) => this.d.log("merge-queue.suite-discovery", { outcome: "miss", reason });
+    if (typeof sha !== "string" || !/^[0-9a-f]{40}$/.test(sha)) return miss("invalid-sha");
+    const gate = await this.latestGateRun(sha);
+    if (!gate) return miss("gate-missing");
+    if (gate.status !== "completed") return miss("gate-pending");
+    if (gate.conclusion !== "success") return miss("gate-failed");
+    if (!gate.external_id) {
+      this.d.log("merge-queue.suite-discovery", { outcome: "legacy-commit-lookup" });
+      const ids = await this.call(() => this.d.github.listOpenPullNumbers(sha));
+      yield* this.lookupPulls(ids);
+      return;
+    }
+    const tag = PR_GATE_ID.exec(gate.external_id);
+    if (!tag) return miss("invalid-gate-tag");
+    const pr = Number(tag[1]);
+    this.d.log("merge-queue.suite-discovery", { outcome: "recovered", pr });
+    const pull = await this.call(() => this.d.github.getPull(pr));
+    yield { ...pull, requireGateTag: true };
+  }
+
+  private async *lookupPulls(ids: number[]): AsyncGenerator<PullSummary> {
+    for (const n of new Set(ids)) {
+      if (Number.isSafeInteger(n) && n > 0) yield await this.call(() => this.d.github.getPull(n));
+    }
+  }
+
+  private async *candidates(ev: MergeQueueEvent, res: MergeQueueResult): AsyncGenerator<QueueCandidate> {
     const target = ev.pr?.number ?? ev.review?.pr;
     let ids = target !== undefined ? [target] : ev.check?.pull_requests;
     // Fork checks carry no PR numbers, and GitHub lists no PRs for a commit that only exists in a fork. The gate's
@@ -138,13 +217,15 @@ export class MergeQueue {
       const m = PR_GATE_ID.exec(tag ?? "");
       if (m) ids = [Number(m[1])];
       else if (tag) return; // a merge-group gate (`queue:`, `merge-group`, `revoked:`) names no PR to enqueue
+      else if (ev.kind === "check_suite.completed" && ev.check.app_slug === "github-actions" && ev.check.conclusion === "success") {
+        yield* this.resolveActionsSuite(ev.check.head_sha);
+        return;
+      }
       // Untagged checks (suites, older gates): resolve the commit rather than scanning all open PRs.
       else if (sha) ids = await this.call(() => this.d.github.listOpenPullNumbers(sha));
     }
     if (ids?.length) {
-      for (const n of new Set(ids)) {
-        if (Number.isSafeInteger(n) && n > 0) yield await this.call(() => this.d.github.getPull(n));
-      }
+      yield* this.lookupPulls(ids);
     } else if (!ev.kind && !ev.check) {
       yield* this.scan(ev.source === "aws.events" ? ev.time : undefined, res);
     }
@@ -203,7 +284,7 @@ export class MergeQueue {
     }
   }
 
-  private async consider(p: PullSummary, res: MergeQueueResult, second = false): Promise<void> {
+  private async consider(p: QueueCandidate, res: MergeQueueResult, second = false): Promise<void> {
     const gh = this.d.github;
     const c = this.d.config;
     const skip = (why: Skip) => void (res.skipped[p.number] = why);
@@ -211,19 +292,26 @@ export class MergeQueue {
     if (p.base.ref !== c.baseRef) return skip("base");
     if (p.labels.some((l) => HOLD_LABELS.has(l.name))) return skip("held");
     const sha = p.head.sha;
-    // The required check, from the pinned App, on this exact head SHA; the newest run decides.
-    const runs = (await this.call(() => gh.listCheckRunsForRef(sha, { check_name: c.gateCheckName })))
-      .filter((r) => r.name === c.gateCheckName && r.head_sha === sha && r.app?.slug === c.gateAppSlug)
-      .sort((a, b) => b.id - a.id);
-    const gate = runs[0];
+    // One read of every check on the head: the gate, and whether any other check failed.
+    const runs = await this.call(() => gh.listCheckRunsForRef(sha, {}));
+    const gate = this.gateOf(runs, sha);
     // Older runs lack an external ID. Never let another PR's newer check clear a hold on a shared SHA.
-    if (!gate || (gate.external_id && gate.external_id !== `pr:${p.number}`)) return skip("gate-missing");
+    // A candidate discovered by its live tag must still have that binding when rechecked.
+    if (!gate || ((p.requireGateTag || gate.external_id) && gate.external_id !== `pr:${p.number}`)) return skip("gate-missing");
     if (gate.status !== "completed") return skip("gate-pending");
     if (gate.conclusion !== "success") return skip("gate-failed");
+    const failed = failedChecks(runs, sha, c.gateCheckName, c.ignoredChecks);
+    if (failed.length) {
+      this.d.log("merge-queue.check-failed", { pr: p.number, head_sha: sha, checks: failed.slice(0, 10) });
+      return skip("check-failed");
+    }
+    // Opt-in: a check that is still running may yet fail. Its suite's completion event brings the PR back.
+    if (c.waitForChecks && pendingChecks(runs, sha, c.gateCheckName, c.ignoredChecks).length) return skip("check-pending");
     const history = await this.call(() => gh.getQueueHistory(p.node_id));
     if (!history) return skip("closed");
     if (history.queued) return skip("queued");
-    // A stale green gate must not keep re-enqueuing an ejected PR. Allow one delayed retry for transient CI.
+    // A stale green gate must not keep re-enqueuing an ejected PR. Allow one delayed retry for transient CI,
+    // none after a removal for failed checks or by a person.
     const hold = removalHold(history.removed, Date.parse(gate.completed_at ?? "") || 0);
     if (hold) return skip(hold);
     const detail = await this.call(() => gh.getPull(p.number));

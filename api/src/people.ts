@@ -1,5 +1,5 @@
 // People, tiers (01 §2.3, policy/tiers.yaml), probation, limits, conflicts and badges.
-import { activeException, activeImplementers, type SnapshotThroughput, type Tier, type TierException } from "@shrincs/checker";
+import { REVERSAL_EVENT, activeException, activeImplementers, type SnapshotThroughput, type Tier, type TierException } from "@shrincs/checker";
 import { appendAudit } from "./audit.ts";
 import type { Ctx } from "./context.ts";
 import { all, get, run, tx } from "./db.ts";
@@ -137,13 +137,21 @@ function reevaluateEntry(ctx: Ctx, p: PersonRow, entry: Record<string, unknown>,
 /** Project-record inputs for T2/T3 (01 §2.3). */
 export function projectInputs(ctx: Ctx, id: number, now: Date): Record<string, number | boolean> {
   const since30 = iso(new Date(now.getTime() - 30 * DAY));
-  const entries = all<{ seq: number; event: string; centipoints: number; at: string; reverses: number | null }>(
-    ctx.db, "SELECT seq, event, centipoints, at, reverses FROM ledger WHERE person = ?", id,
+  const entries = all<{ seq: number; event: string; subject: string; centipoints: number; at: string; reverses: number | null }>(
+    ctx.db, "SELECT seq, event, subject, centipoints, at, reverses FROM ledger WHERE person = ? ORDER BY seq", id,
   );
   const reversed = new Set(entries.filter((e) => e.reverses !== null).map((e) => e.reverses));
   const accepted = entries.filter((e) => ACCEPTED_EVENTS.has(e.event) && e.centipoints > 0 && !reversed.has(e.seq));
   const acceptedDays = new Set(accepted.map((e) => utcDay(e.at))).size;
-  const recentReversal = entries.some((e) => e.event === "reversal" && e.at >= since30);
+  // Only a `reversal` counts: a decided outcome changed and the credit no longer stands. A `reconcile-adjust` (an
+  // amount the reconcile changed) never counts, and neither does a `reversal` whose credit was posted again later
+  // and stands now (rows written before `reconcile-adjust` existed). ADR 4004 amendment of 2026-12-12.
+  const bySeq = new Map(entries.map((e) => [e.seq, e]));
+  const restored = (r: { seq: number; reverses: number | null }) => {
+    const orig = r.reverses !== null ? bySeq.get(r.reverses) : undefined;
+    return orig !== undefined && entries.some((e) => e.seq > r.seq && e.event === orig.event && e.subject === orig.subject && e.centipoints > 0 && !reversed.has(e.seq));
+  };
+  const recentReversal = entries.some((e) => e.event === REVERSAL_EVENT && e.at >= since30 && !restored(e));
   const reviews = all<{ matched: number | null; at: string; violation: number }>(ctx.db, "SELECT matched, at, violation FROM review_history WHERE reviewer = ?", id);
   const decided = reviews.filter((r) => r.matched !== null);
   const matched = decided.filter((r) => r.matched === 1);
@@ -171,10 +179,11 @@ export function computeTier(ctx: Ctx, entryMet: boolean, inputs: Record<string, 
   const t2 = ctx.policy.tiers.tiers.T2 as unknown as TierSpec;
   const t3 = ctx.policy.tiers.tiers.T3 as unknown as TierSpec;
   const isT2 = Number(inputs.accepted_outputs) >= (t2.accepted_outputs ?? 10) && Number(inputs.accepted_distinct_days) >= (t2.distinct_days ?? 3) && !inputs.reversal_last_30d;
-  if (!isT2) return "T1";
+  // Owner decision 2026-12-12 (ADR 0032 amendment): T3 rests on the review record alone. It no longer needs T2,
+  // which a person who only reviews can never reach (reviews of objects are not accepted outputs).
   const isT3 = Number(inputs.matched_reviews) >= (t3.matched_reviews ?? 30) && Number(inputs.matched_distinct_days) >= (t3.distinct_days ?? 7)
     && Number(inputs.match_rate) >= (t3.match_rate ?? 0.8) && Number(inputs.independence_violations) === 0;
-  return isT3 ? "T3" : "T2";
+  return isT3 ? "T3" : isT2 ? "T2" : "T1";
 }
 
 /**
@@ -324,7 +333,10 @@ export function limits(ctx: Ctx, p: PersonRow): Limits {
   const h = ctx.policy.leases.hoarding;
   const since = iso(new Date(ctx.now().getTime() - h.slot_penalty_days * DAY));
   const expiries = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'expired' AND ended_at >= ?", p.id, since)?.n ?? 0;
-  const releases = get<{ n: number }>(ctx.db, "SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'released' AND release_reason != 'submitted' AND ended_at >= ?", p.id, since)?.n ?? 0;
+  // Releases the sweep made (`system_release_reasons`: no-progress) are not the holder's choice and do not count (issue 356).
+  const system = ctx.policy.leases.system_release_reasons ?? [];
+  const notSystem = system.length ? ` AND release_reason NOT IN (${system.map(() => "?").join(",")})` : "";
+  const releases = get<{ n: number }>(ctx.db, `SELECT COUNT(*) AS n FROM leases WHERE holder = ? AND state = 'released' AND release_reason != 'submitted'${notSystem} AND ended_at >= ?`, p.id, ...system, since)?.n ?? 0;
   const penalty = expiries > h.expiries_per_7d || releases > h.non_submitted_releases_per_7d;
   if (penalty && leases > 0) leases = Math.max(h.min_slots, leases - 1);
   const th = throughput(ctx, p);

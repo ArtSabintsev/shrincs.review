@@ -3,13 +3,15 @@ import { describe, expect, it } from "vitest";
 import { acceptanceInstant, nodeAcceptedAt } from "../src/derive.ts";
 import type { Designation } from "../src/auto-review.ts";
 import type { CommonFrontMatter, GraveyardFrontMatter, RecordFile, RepoContent, ReviewFrontMatter } from "../src/model.ts";
-import { OBJECT_POINT_EVENTS, acceptedObjects, objectPoints, type PointsPolicy } from "../src/points.ts";
+import { OBJECT_POINT_EVENTS, OBJECT_REVIEW_MATCHED_EVENT, acceptedObjects, objectPoints as allObjectPoints, type PointsPolicy } from "../src/points.ts";
 import { common, conRec, ctx, emptyRepo, policy, rec, reviewRec, spcRec } from "./fixtures.ts";
 
 // The cap tests were sized for a 10-point daily cap; they keep checking the mechanism with that number (the value in
 // force is 5000 since ADR 0037, pinned in points.test.ts).
 const pp = { ...(policy.points as unknown as PointsPolicy), graph_daily_cap: 1000 };
 const sum = (xs: { centipoints: number }[]) => xs.reduce((a, b) => a + b.centipoints, 0);
+/** Graph and deliverable entries only: matched object reviews (same function) are tested in object-review-points.test.ts. */
+const objectPoints = (...args: Parameters<typeof allObjectPoints>) => allObjectPoints(...args).filter((e) => e.event !== OBJECT_REVIEW_MATCHED_EVENT);
 const of = (xs: { person: number; event: string; subject: string; centipoints: number }[]) => xs.map((x) => [x.person, x.event, x.subject, x.centipoints]);
 
 let seq = 0;
@@ -143,19 +145,46 @@ describe("deliverables (REQ-908)", () => {
       [3, "explainer-approved", "EXP-01-a", pp.explainer_module],
     ]);
   });
-  it("pays vector sets and adapters only the amount their lease locked, clamped to the range; deliverables are not capped", () => {
+  it("pays vector sets and adapters the amount their lease locked, clamped to the range; deliverables are not capped", () => {
     const tvs = Array.from({ length: 4 }, (_, i) => node(`crosstest/vectors/TVS-00000${i + 1}.md`, `TVS-00000${i + 1}`, "test-vector-set"));
     const adp = node("crosstest/adapters/ADP-x/ADP-x.md", "ADP-x", "adapter");
     const repo = emptyRepo({ nodes: [...tvs, adp], reviews: [...tvs, adp].flatMap((n) => two(n.data.id)) });
-    expect(objectPoints(repo, ctx(), pp)).toEqual([]);
-    expect(objectPoints(repo, ctx(), pp, { pointsLocked: () => null })).toEqual([]);
-    const locked: Record<string, number> = { "TVS-000001": 500, "TVS-000002": 4000, "TVS-000003": 99999, "ADP-x": 100 };
+    const locked: Record<string, number> = { "TVS-000001": 700, "TVS-000002": 4000, "TVS-000003": 99999, "ADP-x": 100 };
     expect(of(objectPoints(repo, ctx(), pp, { pointsLocked: (id) => locked[id] })).sort()).toEqual([
       [1, "adapter-accepted", "ADP-x", pp.deliverable_range[0]],
-      [1, "vectors-accepted", "TVS-000001", 500],
+      [1, "vectors-accepted", "TVS-000001", 700],
       [1, "vectors-accepted", "TVS-000002", 4000],
       [1, "vectors-accepted", "TVS-000003", pp.deliverable_range[1]],
+      // No lock: the by-outcome amount (owner decision 2026-12-12).
+      [1, "vectors-accepted", "TVS-000004", 500],
     ]);
+  });
+  it("pays a vector set or adapter whose lease locked nothing the policy's by-outcome amount, split equally among its authors", () => {
+    expect(pp).toMatchObject({ vectors_by_outcome: 500, adapter_by_outcome: 1000 });
+    const tvs = node("crosstest/vectors/TVS-000001.md", "TVS-000001", "test-vector-set", { authors: [1, 2] });
+    const adp = node("crosstest/adapters/ADP-x/ADP-x.md", "ADP-x", "adapter", { authors: [3] });
+    const draft = node("crosstest/vectors/TVS-000002.md", "TVS-000002", "test-vector-set");
+    const repo = emptyRepo({ nodes: [tvs, adp, draft], reviews: [...two("TVS-000001"), ...two("ADP-x"), objReview("TVS-000002", 8)] });
+    const expected = [
+      [1, "vectors-accepted", "TVS-000001", 250],
+      [2, "vectors-accepted", "TVS-000001", 250],
+      [3, "adapter-accepted", "ADP-x", 1000],
+    ];
+    // A by-outcome lease (null), no lease at all (undefined) and no lease facts give the same entries.
+    expect(of(objectPoints(repo, ctx(), pp, { pointsLocked: () => null })).sort()).toEqual(expected);
+    expect(of(objectPoints(repo, ctx(), pp, { pointsLocked: () => undefined })).sort()).toEqual(expected);
+    expect(of(objectPoints(repo, ctx(), pp)).sort()).toEqual(expected);
+    // The amount is clamped to deliverable_range like a locked one.
+    expect(of(objectPoints(repo, ctx(), { ...pp, vectors_by_outcome: 100, adapter_by_outcome: 99999 })).sort()).toEqual([
+      [1, "vectors-accepted", "TVS-000001", 150],
+      [2, "vectors-accepted", "TVS-000001", 150],
+      [3, "adapter-accepted", "ADP-x", pp.deliverable_range[1]],
+    ]);
+    // A policy without the keys (points-3 and earlier) pays nothing without a lock, as before.
+    const old: PointsPolicy = { ...pp };
+    delete old.vectors_by_outcome;
+    delete old.adapter_by_outcome;
+    expect(objectPoints(repo, ctx(), old, { pointsLocked: () => null })).toEqual([]);
   });
   it("names every event it can emit in OBJECT_POINT_EVENTS", () => {
     const repo = emptyRepo({
@@ -163,7 +192,7 @@ describe("deliverables (REQ-908)", () => {
       graveyard: [grv("GRV-000001", "null-result"), grv("GRV-000002", "failed-refutation")],
     });
     repo.reviews = [...repo.nodes, ...repo.graveyard].flatMap((n) => two(String(n.data.id)));
-    const events = new Set(objectPoints(repo, ctx(), pp, { pointsLocked: () => 300 }).map((e) => e.event));
+    const events = new Set(allObjectPoints(repo, ctx(), pp, { pointsLocked: () => 300 }).map((e) => e.event));
     expect([...events].sort()).toEqual([...OBJECT_POINT_EVENTS].sort());
   });
 });

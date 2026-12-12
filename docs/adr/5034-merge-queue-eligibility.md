@@ -16,6 +16,16 @@ merge-queue endpoint.
   `shrincs-review-bot` is `completed/success`. It is not already in the queue. GitHub reports `mergeable: true`
   (not `dirty`), and the head SHA is unchanged since the check was read. It touches no platform path from
   `policy/paths.yaml` other than `baseline/**`.
+- No other check on the head SHA has failed. The read that finds the gate returns every check run on the commit;
+  for each App and check name the newest run decides, and `failure`, `timed_out`, `startup_failure` or
+  `action_required` holds the PR (`check-failed`). Pending, cancelled and skipped runs do not. The gate alone is
+  not enough: on 2026-12-12 a PR with a passing gate and a failing `check` was queued twice, failed the same test
+  in its merge group, and left about 70 entries behind it unmergeable for half an hour. `IGNORED_CHECKS`
+  (comma-separated names, empty by default) exempts a check that is known to be unreliable.
+- The gate finishes seconds after a push and `check` takes about five minutes, and only `shrincs-gate` and
+  `ci-merge-group` are required for the queue. So a PR can be queued while `check` is still running. With
+  `WAIT_FOR_CHECKS=true` a running check on the head holds the PR too (`check-pending`), and the completed
+  suite's webhook brings it back. It is off by default: it adds the length of `check` to every PR that runs it.
 - Enqueue uses GraphQL `enqueuePullRequest(pullRequestId, expectedHeadOid = checked SHA)`. Squash-only and
   batching (≤ 50 / 15 min) are repo merge-queue settings, not code. No approve, merge, push or ruleset call
   exists in the port.
@@ -24,15 +34,22 @@ merge-queue endpoint.
   again when its missing check arrives.
 - The existing queue-entry lookup also reads the PR's last two removal times. After one removal since the latest
   green gate, wait 15 minutes before retrying. After two, stop until a fresh gate passes (`queue-retry-limit`).
-  This counts removals regardless of cause, including manual removals. A new head or a fresh PR evaluation can
-  clear the hold. Check the group's per-PR reason codes first. PR gate runs carry `external_id: pr:<number>` so
+  The lookup reads GitHub's reason for each removal too. A removal for failed checks (`queue-failed-checks`) or
+  by a person (`queue-removed-manually`) is not retried at all: the same head would fail its group again, or
+  undo a maintainer's decision. Removals for any other reason, or with none given, keep the wait-then-stop rule.
+  A new head or a fresh PR evaluation can clear every one of these holds. Check the group's per-PR reason codes first. PR gate runs carry `external_id: pr:<number>` so
   a different PR with the same commit cannot clear the hold. Older untagged gates remain eligible.
 - Review and check webhooks target the named PRs. A fork check carries no PR numbers, and GitHub lists no
   PRs for a commit that exists only in a fork, so a gate check names its PR through `external_id: pr:<number>`
   (carried in the normalized event). The tag is only a pointer: the gate, the head SHA and every other
   condition are read from GitHub as for any other PR. A gate tagged for a merge group names no PR and ends
-  the run without a further call. Untagged checks fall back to the commit's open PRs. Unresolved associations wait
-  for the schedule. Destroyed groups do not trigger scans or a new gate.
+  the run without a further call. Untagged checks normally fall back to the commit's open PRs. A successful
+  `check_suite.completed` from `github-actions` with no PR numbers or tag instead looks up the live gate for
+  the suite's SHA. Only the newest run matching the configured gate name, App slug and SHA can supply a
+  candidate, and only if it completed successfully and carries a canonical `pr:<number>` tag. A successful
+  matching legacy gate without a tag falls back to the commit's open PRs. The suite only triggers discovery:
+  `consider()` reads the gate again and applies the existing eligibility checks, with enqueue pinned to the
+  checked SHA. Misses can be picked up by the scheduled scan. Destroyed groups do not trigger scans or a new gate.
 - GitHub computes `mergeable` in the background, after the first read and again whenever `main` moves. PRs
   that read as unknown get one second look in the same run, after a 2-second wait, with the same checks,
   call budget and enqueue cap. Still unknown: they wait for the next run.
@@ -60,11 +77,13 @@ merge-queue endpoint.
 - Measured on 2026-12-12 with the 15-minute schedule and about 60 record PRs opened per hour: every enqueue
   happened in a scheduled scan, because all record PRs come from forks and the commit lookup found none of
   them. Scans also skipped 14 to 23 PRs each as `mergeable-unknown`, which cost those PRs another interval.
-  With the tag, a green PR is enqueued seconds after its gate; the worst case for a missed webhook is one
-  5-minute scan.
+  A tagged gate or a later successful Actions suite can prompt reconsideration before the next scan. The
+  scheduled scan remains the backstop when neither webhook leads to an enqueue.
 - GitHub calls by merge-queue (same hour): about 300 for 4 scans and about 1,100 for 540 webhook runs that
-  found nothing. Expected after: 600 to 900 for 12 scans, the same number of calls to enqueue each PR (now in
-  the webhook run, not the scan), and no commit lookup for tagged gates. The bot installation's budget is
+  found nothing. The original estimate was 600 to 900 calls for 12 scans. For a successful Actions suite
+  without PR numbers, the live gate lookup replaces the commit lookup unless the gate predates tags. A miss
+  costs one call; a tagged recovery through enqueue costs seven, or ten with the second look, excluding
+  the policy read, pagination and retries. The bot installation's budget is
   shared with hygiene (about 3,900 calls in that hour), so a shorter schedule than 5 minutes needs a
   cheaper scan first.
 - `broker-merge` must allow GraphQL with its token (contents:write + pull_requests:write are enough for

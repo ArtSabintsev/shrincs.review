@@ -12,10 +12,18 @@ export interface PointsPolicy {
   corroboration_window_hours: number;
   review_matched_accept: Record<Severity, number>;
   review_matched_duplicate: number;
+  /** Per matched review of a curated node or deliverable (owner decision 2026-12-12). Absent or 0 = not paid. */
+  review_matched_object?: number;
   base_refute_rate: Record<Severity, number>;
   failed_refutation_accepted: number;
   null_result_accepted: number;
   deliverable_range: [number, number];
+  /**
+   * An accepted vector set or adapter whose lease locked no amount (a `by-outcome` task, or no lease): the total
+   * paid, clamped to `deliverable_range` (owner decision 2026-12-12, ADR 0037 amendment). Absent = not paid.
+   */
+  vectors_by_outcome?: number;
+  adapter_by_outcome?: number;
   explainer_module: number;
   graph_node: number;
   graph_link: number;
@@ -184,7 +192,10 @@ export interface DeliverableInput {
   kind: "failed-refutation" | "null-result" | "explainer" | "proof" | "proof-recheck" | "vectors" | "adapter" | "model";
   subject: string;
   authors: number[];
-  /** Fixed at lease time for proofs, rechecks, vectors, adapters and model sections (REQ-904). */
+  /**
+   * Fixed at lease time for proofs, rechecks, vectors, adapters and model sections (REQ-904). For a vector set or
+   * adapter whose lease locked nothing, `objectPoints` passes the policy's by-outcome amount here.
+   */
   points_locked?: number;
 }
 
@@ -250,7 +261,56 @@ export const GRAPH_NODE_PREFIXES: readonly string[] = ["CON", "SPC", "COD", "IMP
  */
 export const OBJECT_POINT_EVENTS: readonly string[] = [
   "graph-accepted", "null-result-accepted", "failed-refutation-accepted", "vectors-accepted", "adapter-accepted", "explainer-approved",
+  "object-review-matched",
 ];
+
+/** Ledger event of a matched object review. Not an accepted output for tiers (it counts for T3 as a matched review). */
+export const OBJECT_REVIEW_MATCHED_EVENT = "object-review-matched";
+
+const OBJECT_SUPPORT = new Set(["valid", "valid-narrower"]);
+const OBJECT_REFUTE = new Set(["invalid", "not-reproducible", "out-of-scope"]);
+
+export interface MatchedObjectReview {
+  subject: string;
+  reviewer: number;
+  /** The reviewer's earliest matching review record of this object. */
+  review: string;
+}
+
+/**
+ * Object reviews whose verdict agrees with the decided outcome of the object they review, one per reviewer and
+ * object (owner decision 2026-12-12). The definition is the one the API uses to mark a review as matched for tiers
+ * (`markMatched` on import): the object is a node on `main` whose derived status is accepted (a supporting verdict
+ * matches) or rejected (a refuting verdict matches); every review record of the object counts, whatever its round.
+ * Two cases are left out here that can never be the reviewer's own credit or have no settled rule: a review by one
+ * of the object's authors, and proofs (`PRF-`, whose acceptance rule is not `deriveNodeStatus`).
+ * A draft, deprecated or undecided object has no matched reviews, so an entry is reversed when the outcome changes.
+ */
+export function matchedObjectReviews(repo: RepoContent, ctx: DeriveContext): MatchedObjectReview[] {
+  const bySubject = new Map<string, RecordFile<ReviewFrontMatter>[]>();
+  for (const r of repo.reviews) bySubject.set(r.data.subject, [...(bySubject.get(r.data.subject) ?? []), r]);
+  const out: MatchedObjectReview[] = [];
+  for (const n of repo.nodes) {
+    const id = n.data.id;
+    if (typeof id !== "string" || id.startsWith("PRF-")) continue;
+    const reviews = bySubject.get(id);
+    const authors = cleanAuthors(n.data.authors);
+    if (!reviews || authors.length === 0) continue;
+    const status = deriveNodeStatus(n, reviews, ctx);
+    const side = status === "accepted" ? OBJECT_SUPPORT : status === "rejected" ? OBJECT_REFUTE : undefined;
+    if (!side) continue;
+    const seen = new Set<number>();
+    const ordered = [...reviews].sort((a, b) => String(a.data.created ?? "").localeCompare(String(b.data.created ?? "")) || String(a.data.id ?? "").localeCompare(String(b.data.id ?? "")));
+    for (const r of ordered) {
+      const reviewer = r.data.authors?.[0];
+      if (typeof reviewer !== "number" || !Number.isInteger(reviewer) || authors.includes(reviewer) || seen.has(reviewer)) continue;
+      if (!side.has(String(r.data.verdict ?? ""))) continue;
+      seen.add(reviewer);
+      out.push({ subject: id, reviewer, review: String(r.data.id ?? "") });
+    }
+  }
+  return out.sort((a, b) => a.subject.localeCompare(b.subject) || a.reviewer - b.reviewer);
+}
 
 export interface ObjectPointsFacts {
   /** Centipoints fixed at lease time (REQ-904) for the lease that reserved this deliverable's ID. Absent = none locked. */
@@ -317,8 +377,10 @@ const DELIVERABLE_KIND: Record<string, DeliverableInput["kind"]> = {
  * - Graph: `graph_node` plus `graph_link` per declared link, split equally among the node's authors, capped at
  *   `graph_daily_cap` per person per UTC day of acceptance, in acceptance order (then node ID).
  * - Deliverables: the amounts of `deliverablePoints`, split equally among the authors; no cap. Null results and
- *   failed refutations (`GRV-`) and explainer modules have a policy amount; vector sets and adapters are paid
- *   only the amount their lease locked.
+ *   failed refutations (`GRV-`) and explainer modules have a policy amount; vector sets and adapters are paid the
+ *   amount their lease locked, or `vectors_by_outcome` / `adapter_by_outcome` when it locked none.
+ * - Matched object reviews: `review_matched_object` to the reviewer, one entry per reviewer and object
+ *   (`matchedObjectReviews`); no cap, no split.
  */
 export function objectPoints(repo: RepoContent, ctx: DeriveContext, pp: PointsPolicy, facts: ObjectPointsFacts = {}): LedgerDraft[] {
   const accepted = acceptedObjects(repo, ctx);
@@ -328,12 +390,19 @@ export function objectPoints(repo: RepoContent, ctx: DeriveContext, pp: PointsPo
     const kind = DELIVERABLE_KIND[a.event];
     if (!kind) continue;
     if (kind === "vectors" || kind === "adapter") {
-      // REQ-904: these are "fixed per task at lease time". A lease on a `by-outcome` task fixed nothing, and the
-      // policy names no amount for that case, so nothing is posted until the owner decides one (issue #584).
+      // REQ-904: the amount fixed at lease time when the lease locked one. A lease on a `by-outcome` task (or no
+      // lease) fixed nothing; then the policy's by-outcome amount applies (owner decision 2026-12-12, issue #584).
       const locked = facts.pointsLocked?.(a.subject);
-      if (typeof locked !== "number") continue;
-      out.push(...deliverablePoints({ kind, subject: a.subject, authors: a.authors, points_locked: locked }, pp));
+      const amount = typeof locked === "number" ? locked : kind === "vectors" ? pp.vectors_by_outcome : pp.adapter_by_outcome;
+      if (typeof amount !== "number") continue;
+      out.push(...deliverablePoints({ kind, subject: a.subject, authors: a.authors, points_locked: amount }, pp));
     } else out.push(...deliverablePoints({ kind, subject: a.subject, authors: a.authors }, pp));
+  }
+  const perReview = pp.review_matched_object ?? 0;
+  if (perReview > 0) {
+    for (const m of matchedObjectReviews(repo, ctx)) {
+      out.push({ person: m.reviewer, centipoints: perReview, event: OBJECT_REVIEW_MATCHED_EVENT, subject: m.subject, policy_version: pp.version, note: m.review });
+    }
   }
   return out;
 }
@@ -364,26 +433,49 @@ export function pointsForOutcomes(
   return out;
 }
 
+/** A reversal that a decided outcome caused: the reversed credit no longer stands. Counts for tiers (ADR 4004). */
+export const REVERSAL_EVENT = "reversal";
+/**
+ * A reversal that the reconcile made because an amount changed while the outcome still stands: a policy value or a
+ * cap changed, a node's links or authors changed, or the acceptance order under a daily cap moved. Same arithmetic
+ * as `reversal` (it names the row it reverses), but it is not a reversal for tiers (`reversal_last_30d`).
+ */
+export const RECONCILE_ADJUST_EVENT = "reconcile-adjust";
+/** Whether a ledger event takes back an earlier entry (it carries `reverses`, or `reversal-of:<event>` in a draft). */
+export function isReversalEvent(event: string): boolean {
+  return event === REVERSAL_EVENT || event === RECONCILE_ADJUST_EVENT;
+}
+
+export interface ReconcileOptions {
+  /**
+   * Whether the outcome behind (person, event, subject) still stands, whatever amount the rules now pay for it
+   * (for example a node still accepted but paid 0 under a daily cap). A take-back of such a key is a
+   * `reconcile-adjust`. Without it, only a take-back followed by a fresh entry of the same key is one.
+   */
+  stands?: (d: LedgerDraft) => boolean;
+}
+
 /**
  * Bring a posted ledger in line with a recomputed one without editing history (REQ-312, REQ-903, REQ-5104):
- * for each (person, event, subject) whose posted sum differs, append a `reversal` of the posted sum and,
- * when the new amount is non-zero, a fresh entry.
+ * for each (person, event, subject) whose posted sum differs, append a take-back of the posted sum and,
+ * when the new amount is non-zero, a fresh entry. The take-back is a `reversal` when the outcome no longer stands,
+ * and a `reconcile-adjust` when only the amount changed.
  */
-export function reconcileLedger(posted: LedgerDraft[], desired: LedgerDraft[], policyVersion: string): LedgerDraft[] {
+export function reconcileLedger(posted: LedgerDraft[], desired: LedgerDraft[], policyVersion: string, opts: ReconcileOptions = {}): LedgerDraft[] {
   const key = (e: LedgerDraft) => `${e.person}|${e.event}|${e.subject}`;
   const sum = (list: LedgerDraft[]) => {
     const m = new Map<string, { e: LedgerDraft; cp: number }>();
     for (const e of list) {
-      if (e.event === "reversal") continue;
+      if (isReversalEvent(e.event)) continue;
       const k = key(e);
       m.set(k, { e, cp: (m.get(k)?.cp ?? 0) + e.centipoints });
     }
     return m;
   };
-  // Reversals in the posted ledger carry the reversed event in `note` as "reversal-of:<event>".
+  // Take-backs in the posted ledger carry the reversed event in `note` as "reversal-of:<event>".
   const p = sum(posted);
   for (const e of posted) {
-    if (e.event !== "reversal" || !e.note?.startsWith("reversal-of:")) continue;
+    if (!isReversalEvent(e.event) || !e.note?.startsWith("reversal-of:")) continue;
     const k = `${e.person}|${e.note.slice("reversal-of:".length)}|${e.subject}`;
     const cur = p.get(k);
     if (cur) cur.cp += e.centipoints;
@@ -396,7 +488,10 @@ export function reconcileLedger(posted: LedgerDraft[], desired: LedgerDraft[], p
     if (have === (want?.cp ?? 0)) continue;
     const base = (want ?? p.get(k))?.e;
     if (!base) continue;
-    if (have !== 0) out.push({ person: base.person, centipoints: -have, event: "reversal", subject: base.subject, policy_version: policyVersion, note: `reversal-of:${base.event}` });
+    if (have !== 0) {
+      const adjust = (want !== undefined && want.cp !== 0) || opts.stands?.(base) === true;
+      out.push({ person: base.person, centipoints: -have, event: adjust ? RECONCILE_ADJUST_EVENT : REVERSAL_EVENT, subject: base.subject, policy_version: policyVersion, note: `reversal-of:${base.event}` });
+    }
     if (want && want.cp !== 0) out.push({ ...want.e, centipoints: want.cp, policy_version: policyVersion });
   }
   return out;
