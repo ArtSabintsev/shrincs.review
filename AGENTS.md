@@ -220,11 +220,11 @@ minutes is wasted work, however correct it is.
 - **Say what it is about.** If the finding is not about the SHRINCS scheme itself (CHECKSIGMUX draft, SHRINCSNET
   node or wallet, another implementation), the first sentence of "The issue" says so.
 - **Title and summary** follow the same rules; the title has at most 110 characters.
-- **The gate checks** what a program can, on findings created from 2026-12-13 (`checker/src/plain-writing.ts`): the
+- **The gate checks** what a program can, on findings created from 2026-12-14 (`checker/src/plain-writing.ts`): the
   five headings in order, none empty, 40 to 250 words in the first four, no project identifiers and no code block
   there (errors); a long title or an identifier in the title (flags). Reviewers and the automatic review judge the
   rest and list what they could not follow under "Unclear terms:".
-- Findings created before 2026-12-13 are exempt. The maintainers add a reading note to each of them on the site;
+- Findings created before 2026-12-14 are exempt. The maintainers add a reading note to each of them on the site;
   the records themselves are not rewritten.
 
 ## 2. What SHRINCSNET is

@@ -8,7 +8,7 @@ import { err, flag, type Issue } from "./issues.ts";
 import type { RepoContent } from "./model.ts";
 
 /** Findings created on or after this day (their `created` field) must follow the rule. Earlier ones are exempt. */
-export const PLAIN_WRITING_FROM = "2026-12-13";
+export const PLAIN_WRITING_FROM = "2026-12-14";
 
 /** The four reader sections, in order, then the list of introduced words. Headings are matched exactly (case-insensitive). */
 export const PLAIN_SECTIONS = [

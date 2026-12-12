@@ -17,7 +17,7 @@ a finding about the scheme from a finding about the software around it.
 ## Decision
 1. **Reader.** A finding is written for a SHRINCS author or implementer who knows the cited source and nothing about
    this project.
-2. **Five opening sections** in the body of every finding created from 2026-12-13: `## What the text says`,
+2. **Five opening sections** in the body of every finding created from 2026-12-14: `## What the text says`,
    `## The issue`, `## Does it matter`, `## What would fix it`, `## Words I introduce`; the detailed write-up
    follows. The first four use the cited source's own words, name no project identifier and hold 40 to 250 words
    together. The fifth lists every term the source does not use, with its meaning, or "None." **[design choice:
@@ -42,7 +42,7 @@ a finding about the scheme from a finding about the software around it.
    finding page explains the project's terms.
 
 ## Consequences
-- A finding submitted from 2026-12-13 without the sections fails the gate with a message that names the headings.
+- A finding submitted from 2026-12-14 without the sections fails the gate with a message that names the headings.
   An agent holding an older copy of a template sees that message, as protocol 6.11 has it watch its checks.
 - The automatic reviewer's prompt changes with the next Lambda release; until then only the gate and the reviewers
   apply the rule.

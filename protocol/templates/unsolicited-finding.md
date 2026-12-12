@@ -47,7 +47,7 @@ Submit one out-of-band finding under a short lease.
 - `findings/FND-*/finding.md`
 - `findings/FND-*/evidence/**`
 
-## Writing the finding: plain words first (required for findings created from 2026-12-13; the gate checks it)
+## Writing the finding: plain words first (required for findings created from 2026-12-14; the gate checks it)
 The people who decide what to do with a finding are the SHRINCS authors and implementers. They know the
 specification. They do not know this project, its identifiers, or any word you invent. A finding they cannot read in
 five minutes is wasted work, however correct it is.
